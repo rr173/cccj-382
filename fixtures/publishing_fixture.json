@@ -1,0 +1,238 @@
+{
+  "name": "illustration-publishing-clearing-fixture",
+  "description": "Integer-cent fixture covering exact rational splits, largest-remainder rounding, voucher difference, payout FIFO, late refund and claim restoration.",
+  "currency_note": "All amount_cents values are integer minor units. Rate rationals are target minor units per original minor unit.",
+  "steps": [
+    {
+      "name": "health",
+      "method": "GET",
+      "path": "/health"
+    },
+    {
+      "name": "register partner A",
+      "method": "POST",
+      "path": "/api/partners",
+      "body": {"partner_id": "P_A", "name": "插画合作方甲"}
+    },
+    {
+      "name": "register partner B",
+      "method": "POST",
+      "path": "/api/partners",
+      "body": {"partner_id": "P_B", "name": "插画合作方乙"}
+    },
+    {
+      "name": "register solo rounding partner",
+      "method": "POST",
+      "path": "/api/partners",
+      "body": {"partner_id": "P_SOLO", "name": "唯一权利人"}
+    },
+    {
+      "name": "freeze half-half contract ratios",
+      "method": "POST",
+      "path": "/api/contracts",
+      "body": {
+        "contract_id": "C_PUBLISH",
+        "work_title": "合作社双语插画集",
+        "ratios": [
+          {"partner_id": "P_A", "ratio": "1/2"},
+          {"partner_id": "P_B", "ratio": "1/2"}
+        ]
+      }
+    },
+    {
+      "name": "freeze solo contract for rounding tie",
+      "method": "POST",
+      "path": "/api/contracts",
+      "body": {
+        "contract_id": "C_ROUND",
+        "work_title": "取整规则样册",
+        "ratios": [{"partner_id": "P_SOLO", "ratio": "1"}]
+      }
+    },
+    {
+      "name": "receive CNY payment for publishing order",
+      "method": "POST",
+      "path": "/api/receipts",
+      "body": {
+        "receipt_id": "R_PUBLISH",
+        "order_id": "ORDER-PUBLISH-001",
+        "payer": "读者订单",
+        "currency": "CNY",
+        "amount_cents": 100000,
+        "received_at": "2026-01-01T00:00:00Z"
+      }
+    },
+    {
+      "name": "receive small CNY payment for rounding sample",
+      "method": "POST",
+      "path": "/api/receipts",
+      "body": {
+        "receipt_id": "R_ROUND",
+        "order_id": "ORDER-ROUND-001",
+        "currency": "CNY",
+        "amount_cents": 1000,
+        "received_at": "2026-01-01T00:00:00Z"
+      }
+    },
+    {
+      "name": "deliver two numbered pieces against publishing receipt",
+      "method": "POST",
+      "path": "/api/deliveries",
+      "body": {
+        "delivery_id": "D_PUBLISH_01",
+        "receipt_id": "R_PUBLISH",
+        "contract_id": "C_PUBLISH",
+        "delivered_at": "2026-01-15T09:00:00Z",
+        "items": [
+          {"piece_no": 9001, "amount_cents": 10000},
+          {"piece_no": 9002, "amount_cents": 20000}
+        ]
+      }
+    },
+    {
+      "name": "deliver rounding sample pieces",
+      "method": "POST",
+      "path": "/api/deliveries",
+      "body": {
+        "delivery_id": "D_ROUND_01",
+        "receipt_id": "R_ROUND",
+        "contract_id": "C_ROUND",
+        "delivered_at": "2026-01-16T09:00:00Z",
+        "items": [
+          {"piece_no": 8001, "amount_cents": 9},
+          {"piece_no": 8002, "amount_cents": 9},
+          {"piece_no": 8003, "amount_cents": 8},
+          {"piece_no": 8004, "amount_cents": 1}
+        ]
+      }
+    },
+    {
+      "name": "sign publishing USD voucher at frozen 7/50 rate",
+      "method": "POST",
+      "path": "/api/settlements",
+      "body": {
+        "voucher_id": "V_PUBLISH_2026_01",
+        "period_id": "2026-01",
+        "target_currency": "USD",
+        "frozen_at": "2026-02-01T00:00:00Z",
+        "piece_nos": [9001, 9002],
+        "rates": {"CNY": {"numerator": 7, "denominator": 50}}
+      }
+    },
+    {
+      "name": "sign rounding voucher: equal 9/10 remainders tie by piece number",
+      "method": "POST",
+      "path": "/api/settlements",
+      "body": {
+        "voucher_id": "V_ROUND_2026_01",
+        "period_id": "2026-01",
+        "target_currency": "USD",
+        "frozen_at": "2026-02-01T00:00:00Z",
+        "piece_nos": [8001, 8002, 8003, 8004],
+        "rates": {"CNY": {"numerator": 1, "denominator": 10}}
+      }
+    },
+    {
+      "name": "reconcile publishing voucher independently",
+      "method": "GET",
+      "path": "/api/reconciliation/vouchers/V_PUBLISH_2026_01"
+    },
+    {
+      "name": "reconcile rounding voucher independently",
+      "method": "GET",
+      "path": "/api/reconciliation/vouchers/V_ROUND_2026_01"
+    },
+    {
+      "name": "simulate cash payout to A in piece number order",
+      "method": "POST",
+      "path": "/api/payouts",
+      "body": {
+        "payout_id": "PAY_P_A_V_PUBLISH",
+        "partner_id": "P_A",
+        "currency": "USD",
+        "voucher_id": "V_PUBLISH_2026_01",
+        "amount_cents": 2100
+      }
+    },
+    {
+      "name": "simulate cash payout to B in piece number order",
+      "method": "POST",
+      "path": "/api/payouts",
+      "body": {
+        "payout_id": "PAY_P_B_V_PUBLISH",
+        "partner_id": "P_B",
+        "currency": "USD",
+        "voucher_id": "V_PUBLISH_2026_01",
+        "amount_cents": 2100
+      }
+    },
+    {
+      "name": "late refund for R_PUBLISH auto-selects latest piece 9002",
+      "method": "POST",
+      "path": "/api/refunds",
+      "body": {
+        "return_id": "RET_FIXTURE_9002",
+        "receipt_id": "R_PUBLISH",
+        "reason": "fixture late customer refund"
+      }
+    },
+    {
+      "name": "reconcile returned original piece 9002",
+      "method": "GET",
+      "path": "/api/reconciliation/pieces/9002"
+    },
+    {
+      "name": "deliver later piece 9003 under a new frozen rate",
+      "method": "POST",
+      "path": "/api/deliveries",
+      "body": {
+        "delivery_id": "D_PUBLISH_02",
+        "receipt_id": "R_PUBLISH",
+        "contract_id": "C_PUBLISH",
+        "delivered_at": "2026-03-01T09:00:00Z",
+        "items": [{"piece_no": 9003, "amount_cents": 10000}]
+      }
+    },
+    {
+      "name": "sign later voucher at changed frozen rate 0.2",
+      "method": "POST",
+      "path": "/api/settlements",
+      "body": {
+        "voucher_id": "V_PUBLISH_2026_03",
+        "period_id": "2026-03",
+        "target_currency": "USD",
+        "frozen_at": "2026-04-01T00:00:00Z",
+        "piece_nos": [9003],
+        "rates": {"CNY": "0.2"}
+      }
+    },
+    {
+      "name": "offset A future payable with earliest restored/cash claim",
+      "method": "POST",
+      "path": "/api/claims/apply",
+      "body": {"partner_id": "P_A", "currency": "USD"}
+    },
+    {
+      "name": "offset B future payable with earliest restored/cash claim",
+      "method": "POST",
+      "path": "/api/claims/apply",
+      "body": {"partner_id": "P_B", "currency": "USD"}
+    },
+    {
+      "name": "return claim-settled piece 9003 and restore prior claims in order",
+      "method": "POST",
+      "path": "/api/pieces/9003/refund",
+      "body": {"return_id": "RET_FIXTURE_9003", "reason": "fixture refund after claim offset"}
+    },
+    {
+      "name": "inspect A USD ledger and claims",
+      "method": "GET",
+      "path": "/api/partners/P_A/ledger?currency=USD"
+    },
+    {
+      "name": "inspect receipt trace with every numbered piece",
+      "method": "GET",
+      "path": "/api/receipts/R_PUBLISH/reconciliation"
+    }
+  ]
+}
