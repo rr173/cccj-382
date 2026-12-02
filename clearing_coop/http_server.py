@@ -106,6 +106,22 @@ class ClearingHTTPHandler(BaseHTTPRequestHandler):
                     "GET /api/reconciliation/vouchers/{id}",
                     "GET /api/reconciliation/pieces/{piece_no}",
                     "GET /api/receipts/{id}/reconciliation",
+                    "POST /api/warehouses",
+                    "POST /api/editions",
+                    "POST /api/stock/arrivals",
+                    "POST /api/stock/transfers",
+                    "POST /api/stock/transfers/{id}/arrive",
+                    "GET /api/stock",
+                    "POST /api/presales",
+                    "GET /api/presales",
+                    "GET /api/presales/{presale_id}",
+                    "GET /api/fulfillment/plan",
+                    "GET /api/warehouses/{warehouse_id}/fulfillment",
+                    "POST /api/presales/{presale_id}/boxes",
+                    "POST /api/boxes/{box_id}/unpack",
+                    "POST /api/boxes/{box_id}/ship (alias POST /api/shipments)",
+                    "POST /api/presales/{presale_id}/cancel",
+                    "GET /api/boxes/{box_id}",
                 ],
             }
         if path == "/api/partners":
@@ -129,6 +145,22 @@ class ClearingHTTPHandler(BaseHTTPRequestHandler):
         if path == "/api/operation-log":
             return {"operations": s.operation_log(int(query.get("limit", "100")))}
 
+        # Pre-sale fulfillment read endpoints.
+        if path == "/api/warehouses":
+            return {"warehouses": s.list_warehouses()}
+        if path == "/api/editions":
+            return {"editions": s.list_editions()}
+        if path == "/api/stock":
+            return s.list_stock()
+        if path in ("/api/stock/arrivals",):
+            return {"arrivals": s.list_stock()["arrivals"]}
+        if path in ("/api/stock/transfers", "/api/transfers"):
+            return {"transfers": s.list_stock()["transfers"]}
+        if path == "/api/presales":
+            return {"presales": s.list_presales()}
+        if path in ("/api/fulfillment/plan", "/api/fulfillment"):
+            return s.fulfillment_plan(query.get("edition_id"))
+
         routes = [
             ("/api/partners/{partner_id}/ledger", lambda p: s.partner_ledger(p["partner_id"], query.get("currency"))),
             ("/api/partners/{partner_id}", lambda p: s.get_partner(p["partner_id"])),
@@ -149,6 +181,13 @@ class ClearingHTTPHandler(BaseHTTPRequestHandler):
             ("/api/piece/{piece_no}", lambda p: s.piece_reconciliation(int(p["piece_no"]))),
             ("/api/payouts/{payout_id}", lambda p: s.get_payout(p["payout_id"])),
             ("/api/disbursements/{payout_id}", lambda p: s.get_payout(p["payout_id"])),
+            # Pre-sale fulfillment parametrized reads (longer patterns first).
+            ("/api/warehouses/{warehouse_id}/fulfillment",
+             lambda p: s.warehouse_fulfillment(p["warehouse_id"])),
+            ("/api/warehouses/{warehouse_id}", lambda p: s.get_warehouse(p["warehouse_id"])),
+            ("/api/editions/{edition_id}", lambda p: s.get_edition(p["edition_id"])),
+            ("/api/presales/{presale_id}", lambda p: s.get_presale(p["presale_id"])),
+            ("/api/boxes/{box_id}", lambda p: s.get_box(p["box_id"])),
         ]
         for pattern, handler in routes:
             params = self._route_match(pattern, path)
@@ -182,6 +221,22 @@ class ClearingHTTPHandler(BaseHTTPRequestHandler):
         if path in ("/api/payouts", "/api/disbursements"):
             return s.register_payout(payload)
 
+        # Pre-sale fulfillment write endpoints.
+        if path == "/api/warehouses":
+            return s.register_warehouse(payload)
+        if path == "/api/editions":
+            return s.register_edition(payload)
+        if path in ("/api/stock/arrivals", "/api/arrivals"):
+            return s.register_arrival(payload)
+        if path in ("/api/stock/transfers", "/api/transfers"):
+            return s.create_transfer(payload)
+        if path == "/api/presales":
+            return s.create_presale(payload)
+        if path == "/api/boxes":
+            return s.create_box(None, payload)
+        if path in ("/api/shipments", "/api/ship"):
+            return s.ship_box(None, payload)
+
         routes = [
             ("/api/contracts/{contract_id}/ratios", lambda p: s.update_contract_ratios(p["contract_id"], payload)),
             ("/api/receipts/{receipt_id}/refunds", lambda p: s.return_latest_for_receipt(p["receipt_id"], payload)),
@@ -194,6 +249,26 @@ class ClearingHTTPHandler(BaseHTTPRequestHandler):
             ("/api/payouts/{payout_id}/cancel", lambda p: s.withdraw_payout(p["payout_id"], payload)),
             ("/api/disbursements/{payout_id}/withdraw", lambda p: s.withdraw_payout(p["payout_id"], payload)),
             ("/api/disbursements/{payout_id}/reverse", lambda p: s.withdraw_payout(p["payout_id"], payload)),
+            # Pre-sale fulfillment parametrized writes.
+            ("/api/warehouses/{warehouse_id}/arrivals",
+             lambda p: s.register_arrival(payload, p["warehouse_id"])),
+            ("/api/stock/transfers/{transfer_id}/arrive",
+             lambda p: s.arrive_transfer(p["transfer_id"], payload)),
+            ("/api/stock/transfers/{transfer_id}/arrival-confirm",
+             lambda p: s.arrive_transfer(p["transfer_id"], payload)),
+            ("/api/transfers/{transfer_id}/arrive",
+             lambda p: s.arrive_transfer(p["transfer_id"], payload)),
+            ("/api/transfers/{transfer_id}/arrival-confirm",
+             lambda p: s.arrive_transfer(p["transfer_id"], payload)),
+            ("/api/presales/{presale_id}/cancel",
+             lambda p: s.cancel_presale(p["presale_id"], payload)),
+            ("/api/presales/{presale_id}/boxes",
+             lambda p: s.create_box(p["presale_id"], payload)),
+            ("/api/presales/{presale_id}/pack",
+             lambda p: s.create_box(p["presale_id"], payload)),
+            ("/api/boxes/{box_id}/unpack", lambda p: s.unpack_box(p["box_id"], payload)),
+            ("/api/boxes/{box_id}/ship", lambda p: s.ship_box(p["box_id"], payload)),
+            ("/api/boxes/{box_id}/confirm-shipment", lambda p: s.ship_box(p["box_id"], payload)),
         ]
         for pattern, handler in routes:
             params = self._route_match(pattern, path)

@@ -291,6 +291,146 @@ CREATE TABLE IF NOT EXISTS reversal_effects (
 
 CREATE INDEX IF NOT EXISTS idx_reversal_effects_reversal ON reversal_effects(reversal_id);
 CREATE INDEX IF NOT EXISTS idx_reversal_records_return ON reversal_records(return_id);
+
+-- ------------------------------------------------------------------
+-- Pre-sale fulfillment: warehouses, editions (edition -> one contract),
+-- stock arrivals/transfers, presale orders, boxes and shipments.
+-- ------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS warehouses (
+    warehouse_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    created_seq INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS editions (
+    edition_id TEXT PRIMARY KEY,
+    contract_id TEXT NOT NULL REFERENCES contracts(contract_id),
+    title TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    created_seq INTEGER NOT NULL
+);
+
+-- Unboxed, on-hand available copies per warehouse/edition.  Packed copies
+-- are removed from this quantity the moment a box is created; in-transit
+-- transfer quantities live only in stock_transfers.
+CREATE TABLE IF NOT EXISTS warehouse_stock (
+    warehouse_id TEXT NOT NULL REFERENCES warehouses(warehouse_id),
+    edition_id TEXT NOT NULL REFERENCES editions(edition_id),
+    available_qty INTEGER NOT NULL DEFAULT 0 CHECK(available_qty >= 0),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (warehouse_id, edition_id)
+);
+
+CREATE TABLE IF NOT EXISTS stock_arrivals (
+    arrival_id TEXT PRIMARY KEY,
+    warehouse_id TEXT NOT NULL REFERENCES warehouses(warehouse_id),
+    edition_id TEXT NOT NULL REFERENCES editions(edition_id),
+    quantity INTEGER NOT NULL CHECK(quantity > 0),
+    note TEXT,
+    arrived_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    created_seq INTEGER NOT NULL,
+    idempotency_key TEXT UNIQUE
+);
+CREATE INDEX IF NOT EXISTS idx_arrivals_warehouse_edition
+    ON stock_arrivals(warehouse_id, edition_id);
+
+CREATE TABLE IF NOT EXISTS stock_transfers (
+    transfer_id TEXT PRIMARY KEY,
+    edition_id TEXT NOT NULL REFERENCES editions(edition_id),
+    from_warehouse_id TEXT NOT NULL REFERENCES warehouses(warehouse_id),
+    to_warehouse_id TEXT NOT NULL REFERENCES warehouses(warehouse_id),
+    quantity INTEGER NOT NULL CHECK(quantity > 0),
+    status TEXT NOT NULL DEFAULT 'in_transit'
+        CHECK(status IN ('in_transit', 'arrived')),
+    note TEXT,
+    dispatched_at TEXT NOT NULL,
+    arrived_at TEXT,
+    created_at TEXT NOT NULL,
+    created_seq INTEGER NOT NULL,
+    idempotency_key TEXT UNIQUE
+);
+CREATE INDEX IF NOT EXISTS idx_transfers_edition_status
+    ON stock_transfers(edition_id, status);
+
+CREATE TABLE IF NOT EXISTS presale_orders (
+    presale_id TEXT PRIMARY KEY,
+    receipt_id TEXT NOT NULL REFERENCES receipts(receipt_id),
+    edition_id TEXT NOT NULL REFERENCES editions(edition_id),
+    contract_id TEXT NOT NULL REFERENCES contracts(contract_id),
+    quantity INTEGER NOT NULL CHECK(quantity > 0),
+    unit_amount_cents INTEGER NOT NULL CHECK(unit_amount_cents > 0),
+    warehouse_prefs_json TEXT NOT NULL,
+    -- Amount of this order's payment quota still held as a pre-sale
+    -- reservation (not yet converted into registered delivery consumption).
+    -- Initially quantity * unit_amount_cents; each confirmed shipment
+    -- converts shipped_qty * unit to pieces consumption and decrements this;
+    -- cancellation releases the remainder to zero.
+    reserved_cents INTEGER NOT NULL CHECK(reserved_cents >= 0),
+    shipped_qty INTEGER NOT NULL DEFAULT 0 CHECK(shipped_qty >= 0),
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'cancelled')),
+    cancel_id TEXT,
+    cancel_reason TEXT,
+    cancelled_at TEXT,
+    created_at TEXT NOT NULL,
+    created_seq INTEGER NOT NULL,
+    idempotency_key TEXT UNIQUE,
+    request_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_presales_receipt_status
+    ON presale_orders(receipt_id, status);
+CREATE INDEX IF NOT EXISTS idx_presales_edition_seq
+    ON presale_orders(edition_id, status, created_seq);
+
+CREATE TABLE IF NOT EXISTS presale_cancels (
+    cancel_id TEXT PRIMARY KEY,
+    presale_id TEXT NOT NULL UNIQUE REFERENCES presale_orders(presale_id),
+    reason TEXT,
+    released_reserved_cents INTEGER NOT NULL CHECK(released_reserved_cents >= 0),
+    released_box_qty INTEGER NOT NULL DEFAULT 0 CHECK(released_box_qty >= 0),
+    cancelled_box_count INTEGER NOT NULL DEFAULT 0 CHECK(cancelled_box_count >= 0),
+    created_at TEXT NOT NULL,
+    created_seq INTEGER NOT NULL,
+    idempotency_key TEXT UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS presale_boxes (
+    box_id TEXT PRIMARY KEY,
+    presale_id TEXT NOT NULL REFERENCES presale_orders(presale_id),
+    edition_id TEXT NOT NULL REFERENCES editions(edition_id),
+    warehouse_id TEXT NOT NULL REFERENCES warehouses(warehouse_id),
+    quantity INTEGER NOT NULL CHECK(quantity > 0),
+    status TEXT NOT NULL DEFAULT 'packed'
+        CHECK(status IN ('packed', 'shipped', 'unpacked', 'cancelled')),
+    shipment_id TEXT,
+    packed_at TEXT NOT NULL,
+    shipped_at TEXT,
+    unpacked_at TEXT,
+    cancelled_at TEXT,
+    created_at TEXT NOT NULL,
+    created_seq INTEGER NOT NULL,
+    idempotency_key TEXT UNIQUE,
+    request_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_boxes_presale_status ON presale_boxes(presale_id, status);
+CREATE INDEX IF NOT EXISTS idx_boxes_warehouse_status ON presale_boxes(warehouse_id, status);
+CREATE INDEX IF NOT EXISTS idx_boxes_edition_status ON presale_boxes(edition_id, status);
+
+CREATE TABLE IF NOT EXISTS presale_shipments (
+    shipment_id TEXT PRIMARY KEY,
+    box_id TEXT NOT NULL UNIQUE REFERENCES presale_boxes(box_id),
+    presale_id TEXT NOT NULL REFERENCES presale_orders(presale_id),
+    delivery_id TEXT NOT NULL UNIQUE REFERENCES deliveries(delivery_id),
+    piece_count INTEGER NOT NULL CHECK(piece_count > 0),
+    piece_nos_json TEXT NOT NULL,
+    shipped_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    created_seq INTEGER NOT NULL,
+    idempotency_key TEXT UNIQUE
+);
+CREATE INDEX IF NOT EXISTS idx_shipments_presale ON presale_shipments(presale_id);
 """
 
 

@@ -20,6 +20,7 @@ from typing import Any, Iterator
 
 from .database import connect_db
 from .money import ApiError, ConflictError, NotFoundError, as_cents, fraction_dict, parse_fraction
+from .presale import PresaleMixin
 
 
 def now_iso() -> str:
@@ -62,7 +63,7 @@ def normalize_currency(value: Any, field: str = "currency") -> str:
     return code
 
 
-class ClearingService:
+class ClearingService(PresaleMixin):
     def __init__(self, db_path: str = ":memory:"):
         self.db_path = db_path
         self.conn = connect_db(db_path)
@@ -193,10 +194,21 @@ class ClearingService:
             "WHERE receipt_id = ? AND status != 'cancelled_pre'",
             (receipt_id,),
         ).fetchone()
+        presale_reserved = conn.execute(
+            "SELECT COALESCE(SUM(reserved_cents), 0) AS reserved FROM presale_orders "
+            "WHERE receipt_id = ? AND status = 'active'",
+            (receipt_id,),
+        ).fetchone()
         receipt["registered_consumed_cents"] = int(used["consumed"])
         receipt["piece_count"] = int(used["piece_count"])
         receipt["non_pre_cancelled_consumed_cents"] = int(active["consumed"])
         receipt["available_cents"] = receipt["amount_cents"] - receipt["registered_consumed_cents"]
+        receipt["presale_reserved_cents"] = int(presale_reserved["reserved"])
+        receipt["available_to_reserve_cents"] = (
+            receipt["amount_cents"]
+            - receipt["registered_consumed_cents"]
+            - receipt["presale_reserved_cents"]
+        )
         receipt["pieces"] = [
             dict(r)
             for r in conn.execute(
@@ -485,7 +497,10 @@ class ClearingService:
                 )
 
             # Atomic whole-batch capacity check.  The transaction rolls back
-            # every item if any receipt would be over-consumed.
+            # every item if any receipt would be over-consumed.  The quota
+            # available to a direct delivery is the receipt amount minus
+            # historical piece consumption and the unshipped presale
+            # reservations that already hold quota on the same receipt.
             capacity_details = []
             for receipt_id, requested in requested_by_receipt.items():
                 receipt = conn.execute("SELECT amount_cents, currency FROM receipts WHERE receipt_id = ?", (receipt_id,)).fetchone()
@@ -494,16 +509,18 @@ class ClearingService:
                     (receipt_id,),
                 ).fetchone()
                 used = int(used_row["used"])
-                if used + requested > int(receipt["amount_cents"]):
+                presale_reserved = self._presale_reserved_cents(conn, receipt_id)
+                if used + presale_reserved + requested > int(receipt["amount_cents"]):
                     capacity_details.append(
                         {
                             "receipt_id": receipt_id,
                             "currency": receipt["currency"],
                             "receipt_amount_cents": int(receipt["amount_cents"]),
                             "already_consumed_cents": used,
+                            "presale_reserved_cents": presale_reserved,
                             "requested_consumption_cents": requested,
-                            "available_cents": int(receipt["amount_cents"]) - used,
-                            "overage_cents": used + requested - int(receipt["amount_cents"]),
+                            "available_cents": int(receipt["amount_cents"]) - used - presale_reserved,
+                            "overage_cents": used + presale_reserved + requested - int(receipt["amount_cents"]),
                         }
                     )
             if capacity_details:
@@ -1669,6 +1686,8 @@ class ClearingService:
             counts = {
                 table: int(self.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
                 for table in ["receipts", "deliveries", "pieces", "settlement_vouchers", "settlement_lines",
-                              "payouts", "claims", "piece_returns"]
+                              "payouts", "claims", "piece_returns", "warehouses", "editions",
+                              "stock_arrivals", "stock_transfers", "presale_orders", "presale_boxes",
+                              "presale_shipments"]
             }
             return {"status": "ok", "service": "clearing-coop", "time": now_iso(), "counts": counts}

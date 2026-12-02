@@ -14,6 +14,12 @@
 - 已结清件退款时恢复原冲债债权顺序，并把现金实拨反向登记为同收款方、同币种可抵后账债权；
 - 债权 FIFO、禁止跨币种抵销、未来应付不足保留余额；
 - 拨付撤回与并发串行化、幂等键、HTTP 与整数分测试。
+- **预售履约**：仓库与版次资料、版次→唯一作品合同；到货登记与调拨两阶段（在途不属于任何仓）；
+  预售单关联已有收款与合同、整单全额留额度（缺货也留足），同一收款可支持多单并与直接交付共享额度；
+  受理次序优先的确定性重排方案（数量字典序最优 + 仓库偏好字典序平局），支持早单改派仓库（甲走西、乙走东）；
+  装箱锁定（只能装当前安排给该单该仓的数量）、发货前拆箱、发货提交全局件编号并按发货时合同比例
+  正式登记现有交付账；取消只释放未发额度与箱内库存；已发画册退件沿用现有清算业务；
+  到货/调拨/装箱/拆箱/发货/取消全部业务 ID 幂等、可重启查询与请求重送。
 
 ## 运行
 
@@ -255,6 +261,195 @@ curl -X POST http://127.0.0.1:8080/api/payouts/PAY1/withdraw \
 若该拨付的应用已经被后续退件流程用于恢复/新增债权，则返回
 `409 PAYOUT_UNWOUND_BY_REFUND`，避免两套反向互相覆盖。
 
+## 预售履约（Pre-sale Fulfillment）
+
+在现有清算服务之上提供多仓预售履约：仓库能看到当前可以装哪些订单，发货时才把真正发出的画册
+登记进既有交付账（`deliveries` + `pieces`），之后的结算、拨付、退件全部复用原业务。
+
+### 领域模型与额度规则
+
+- **仓库 `warehouses`**：`warehouse_id` 稳定标识，`POST /api/warehouses` 登记。
+- **版次 `editions`**：用 `edition_id`（版次编号）区分库存；每个版次通过 `contract_id`
+  **只对应一个作品合同**，重复登记同一映射返回回放，绑定不同合同返回
+  `409 EDITION_CONTRACT_MISMATCH`。
+- **库存 `warehouse_stock(warehouse, edition).available_qty`**：该仓该版次**未装箱可用**册数。
+  - 到货登记直接增加目的仓可用量；
+  - 调拨发出时立即从源仓扣减，调拨单处于 `in_transit`，**在途数量不属于任何仓的可用量**；
+    到达确认才计入目的仓；
+  - 装箱立即把册数从可用量移入箱锁定；拆箱/取消把箱内册数放回该仓可用量。
+- **预售单 `presale_orders`**：关联一笔已有 `receipt_id` 与版次（合同由版次确定，也可显式传
+  `contract_id` 校验一致），登记 `quantity`（订购册数）、`unit_amount_cents`（每册原币分）、
+  `warehouse_ids`（**按偏好从高到低排序的可发仓库**，不可重复、必须已登记）。
+- **额度占用（与现有收款账统一）**。任一时点，一笔收款可用于“新预售留额 + 直接交付消费”的额度为：
+
+  ```text
+  可用额度 = receipt.amount_cents
+           − Σ pieces.amount_cents        # 历史交付消费（含预售发货登记的件、含已退件件）
+           − Σ presale_orders.reserved_cents  # 有效预售单尚未转成交付的占用
+  ```
+
+  - 受理预售时为整单 `quantity × unit_amount_cents` 留足额度；**即使库存为零（必然缺货）也必须留足**，
+    不足返回 `409 PRESALE_CAPACITY_EXCEEDED` 并带完整明细，整单不写入。
+  - 同一收款可受理多单；现有 `POST /api/deliveries` 的整批容量检查同样扣除预售占用
+    （超额仍为 `409 RECEIPT_OVERACCEPT`，明细新增 `presale_reserved_cents`）。
+  - 装箱不改变金额占用；**确认发货**时，箱内每册按该单 `unit_amount_cents` 写入 `pieces`
+    （一笔发货生成一个 `deliveries` 批次，比例快照取**发货当时**的合同比例），同时把该单
+    `reserved_cents` 等额转为交付消费（`reserved −= 发货册数×单价`，`shipped_qty += 册数`）。
+  - **取消**只释放尚未发出的部分：`reserved_cents` 清零（已发货部分早已转成 `pieces` 消费），
+    所有 `packed` 箱作废并把箱内库存退回仓库；已 `shipped` 的箱与交付账原样保留。
+  - 已发画册之后走现有 `POST /api/pieces/{no}/refund`（结算前取消 / 结算后退件），
+    **不会**自动补库存、不会恢复预售额度。
+
+### 重排方案（确定性，可重启复算）
+
+每次到货、调拨、装箱、拆箱或取消改变可用量后，查询时都按当前事实对所有有效预售的
+**未装箱需求**重新计算方案（方案不落库、由持久事实确定性推导；重启后结果一致）。
+
+1. **数量优先（受理次序字典序）**：预售单按受理 `created_seq` 升序，逐单最大化其可满足册数；
+   较早订单已经能满足的数量绝不为后单减少，但它的**仓库指派可以改派**。实现为带可行性
+   最大流的字典序优化（已用 5000 组随机场景与暴力枚举对拍验证）。
+2. **偏好平局**：数量向量确定后，若仍有多个仓库指派方案，按“受理次序 → 该单所填仓库偏好顺序”
+   逐单元格字典序最大化（即早单优先把更多册数分给它更偏好的仓库），每个单元格取仍存在完整
+   可行补全的最大值。
+
+规范示例（测试 `test_canonical_jia_yi_reassignment_matches_spec_example`）：
+
+```text
+甲先订 1 册，仓库偏好 [东, 西]；乙后订 1 册，只可东仓；东仓、西仓各 1 册。
+数量向量为 (甲=1, 乙=1)；唯一能同时满足的指派是 甲→西仓、乙→东仓。
+```
+
+接口对每张有效预售返回：`remaining_demand_qty`（剩余需求 = 订购 − 已发）、
+`packed_qty`（已装）、`shipped_qty`（已发）、`unpacked_demand_qty`、
+`planned_unpacked_qty`（本次方案为未装箱部分安排的册数）、`shortage_qty`（缺货 =
+未装箱需求 − 方案安排），以及逐仓 `available_qty`（当前可用）、`planned_qty`（本单在该仓的
+方案量）、`packed_qty`（该仓已装箱锁定量）。仓库视角的
+`GET /api/warehouses/{id}/fulfillment` 直接列出“现在可以装哪些订单、各装多少、已有哪些箱”。
+
+装箱校验：一次装箱锁定**一张预售单 + 一个仓库 + 一部分册数**，请求数量必须
+`≤ 当前方案中该单在该仓的 planned_qty`，且仓库可用量充足；否则 `409 BOX_QTY_EXCEEDS_PLAN`
+/ `409 STOCK_INSUFFICIENT`，不产生箱、不扣库存。已装箱册数对其他订单和调拨不可用
+（调拨只能调 `available_qty` 中尚未装箱的库存）。
+
+### 预售 HTTP API
+
+所有写接口仍是 JSON，支持请求体 `idempotency_key` 或 `Idempotency-Key` 头做键级重放；
+此外到货/调拨到达/建箱/发货/取消都以稳定业务 ID（`arrival_id`、`transfer_id`、`box_id`、
+`cancel_id`）和状态机提供业务级幂等：重复确认返回首次结果并带 `replayed_*: true`，
+不二次生效；已发货箱拆箱返回 `409 BOX_ALREADY_SHIPPED`。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/api/warehouses` | 登记仓库 `{warehouse_id, name?}` |
+| `GET` | `/api/warehouses`、`/api/warehouses/{id}` | 仓库列表 / 含库存、已装、在途 |
+| `GET` | `/api/warehouses/{id}/fulfillment` | 该仓当前可装的订单与数量（仓库工作台） |
+| `POST` | `/api/editions` | 登记版次→合同 `{edition_id, contract_id, title?}` |
+| `GET` | `/api/editions`、`/api/editions/{id}` | 版次列表 / 详情（含合同比例） |
+| `POST` | `/api/stock/arrivals`（或 `/api/warehouses/{wid}/arrivals`） | 登记到货 `{arrival_id, warehouse_id, edition_id, quantity}` |
+| `POST` | `/api/stock/transfers`（别名 `/api/transfers`） | 调拨发出 `{transfer_id, edition_id, from_warehouse_id, to_warehouse_id, quantity}` |
+| `POST` | `/api/stock/transfers/{id}/arrive`（及 `/api/transfers/{id}/arrive`、`.../arrival-confirm`） | 调拨到达确认，计入目的仓 |
+| `GET` | `/api/stock` | 全部库存、到货记录、调拨单与在途总量 |
+| `POST` | `/api/presales` | 受理预售单（整单留额 + 生成方案） |
+| `GET` | `/api/presales`、`/api/presales/{id}` | 预售列表 / 单张完整追踪（方案、箱、已发件、原收款） |
+| `GET` | `/api/fulfillment/plan?edition_id=` | 全局履约方案（逐单剩余需求/各仓可装/缺货/已装/已发） |
+| `POST` | `/api/presales/{id}/boxes`（或 `POST /api/boxes`） | 装箱 `{box_id, warehouse_id, quantity}` |
+| `POST` | `/api/boxes/{box_id}/unpack` | 发货前拆箱，册数放回该仓 |
+| `POST` | `/api/boxes/{box_id}/ship`（或 `POST /api/shipments`，体含 `box_id`） | 确认发货 `{piece_nos: [全局件编号...], shipment_id?}` |
+| `GET` | `/api/boxes/{box_id}` | 箱详情（含发货单与逐件记录） |
+| `POST` | `/api/presales/{id}/cancel` | 取消预售 `{cancel_id?, reason?}`，释放未发额度与箱内库存 |
+
+### 接口用法（curl 走一遍规范示例）
+
+```bash
+# 0) 基础资料：合作方 + 合同（比例和为 1）、两个仓库、一个版次、一笔收款
+curl -s -X POST localhost:8080/api/partners -H 'Content-Type: application/json' \
+  -d '{"partner_id":"P1","name":"合作社"}'
+curl -s -X POST localhost:8080/api/contracts -H 'Content-Type: application/json' \
+  -d '{"contract_id":"C1","ratios":[{"partner_id":"P1","ratio":"1"}]}'
+curl -s -X POST localhost:8080/api/warehouses -H 'Content-Type: application/json' \
+  -d '{"warehouse_id":"E","name":"东仓"}'
+curl -s -X POST localhost:8080/api/warehouses -H 'Content-Type: application/json' \
+  -d '{"warehouse_id":"W","name":"西仓"}'
+curl -s -X POST localhost:8080/api/editions -H 'Content-Type: application/json' \
+  -d '{"edition_id":"ED1","contract_id":"C1"}'
+curl -s -X POST localhost:8080/api/receipts -H 'Content-Type: application/json' \
+  -d '{"receipt_id":"R1","currency":"CNY","amount_cents":100000}'
+
+# 1) 两仓各到货一册
+curl -s -X POST localhost:8080/api/stock/arrivals -H 'Content-Type: application/json' \
+  -d '{"arrival_id":"ARR_E","warehouse_id":"E","edition_id":"ED1","quantity":1}'
+curl -s -X POST localhost:8080/api/stock/arrivals -H 'Content-Type: application/json' \
+  -d '{"arrival_id":"ARR_W","warehouse_id":"W","edition_id":"ED1","quantity":1}'
+
+# 2) 甲（偏好东、西）与乙（只能东）
+curl -s -X POST localhost:8080/api/presales -H 'Content-Type: application/json' \
+  -d '{"presale_id":"JIA","receipt_id":"R1","edition_id":"ED1","quantity":1,
+       "unit_amount_cents":10000,"warehouse_ids":["E","W"]}'
+curl -s -X POST localhost:8080/api/presales -H 'Content-Type: application/json' \
+  -d '{"presale_id":"YI","receipt_id":"R1","edition_id":"ED1","quantity":1,
+       "unit_amount_cents":10000,"warehouse_ids":["E"]}'
+
+# 3) 看方案：甲 -> W，乙 -> E
+curl -s localhost:8080/api/fulfillment/plan | python3 -m json.tool
+curl -s localhost:8080/api/warehouses/E/fulfillment | python3 -m json.tool
+
+# 4) 按方案装箱（数量不得超过方案量）
+curl -s -X POST localhost:8080/api/presales/JIA/boxes -H 'Content-Type: application/json' \
+  -d '{"box_id":"BOX_J","warehouse_id":"W","quantity":1}'
+curl -s -X POST localhost:8080/api/presales/YI/boxes -H 'Content-Type: application/json' \
+  -d '{"box_id":"BOX_Y","warehouse_id":"E","quantity":1}'
+
+# 5) 确认发货：提交箱号与每册全局件编号 -> 正式登记交付
+curl -s -X POST localhost:8080/api/boxes/BOX_J/ship -H 'Content-Type: application/json' \
+  -d '{"piece_nos":[9001]}'
+curl -s -X POST localhost:8080/api/boxes/BOX_Y/ship -H 'Content-Type: application/json' \
+  -d '{"piece_nos":[9002]}'
+
+# 6) 按预售单查箱、已发件与原收款；已发件进入既有对账/结算
+curl -s localhost:8080/api/presales/JIA | python3 -m json.tool
+curl -s localhost:8080/api/reconciliation/pieces/9001 | python3 -m json.tool
+```
+
+调拨两阶段与取消：
+
+```bash
+# 调拨：发出后在途，到达确认才入目的仓
+curl -s -X POST localhost:8080/api/stock/transfers -H 'Content-Type: application/json' \
+  -d '{"transfer_id":"TR1","edition_id":"ED1","from_warehouse_id":"E","to_warehouse_id":"W","quantity":2}'
+curl -s -X POST localhost:8080/api/stock/transfers/TR1/arrive -H 'Content-Type: application/json' -d '{}'
+
+# 发货前可拆箱；取消释放未发额度与箱内库存
+curl -s -X POST localhost:8080/api/boxes/BOX_X/unpack -H 'Content-Type: application/json' -d '{}'
+curl -s -X POST localhost:8080/api/presales/PS_X/cancel -H 'Content-Type: application/json' \
+  -d '{"cancel_id":"CAN_X","reason":"缺货取消"}'
+```
+
+可运行的端到端演示（自动在进程内启动服务并断言甲/乙指派）：
+
+```bash
+python3 scripts/presale_demo.py                       # 进程内临时库
+python3 scripts/presale_demo.py --url http://127.0.0.1:8080
+```
+
+数据驱动的完整场景夹具（45 步，含调拨、拆箱、取消回放、直接交付、结算与退件）：
+
+```bash
+PORT=8099 DB=/tmp/presale-demo.db ./scripts/run_server.sh
+python3 scripts/load_fixture.py --url http://127.0.0.1:8099 \
+  --fixture fixtures/presale_fixture.json
+```
+
+### 预售并发与原子性
+
+- 所有服务调用仍由进程内 `RLock` 串行化，每个写操作在单个 SQLite `BEGIN IMMEDIATE`
+  事务内完成；方案计算、容量检查、箱/库存/额度/交付登记在同一事务中决策与提交。
+- 因此“调拨、装箱、直接交付、发货同时到达”的任意交错都等价于某个完整受理次序；
+  编号冲突、件数不符、额度不足、超方案装箱等失败整体回滚，不会留下半箱出库、
+  部分交付或悬空占用。
+- `tests/test_presale.py` 含 31 个测试，其中 HTTP 并发用例覆盖：15 个并发预售抢同一收款额度
+  （恰好 10 单成功）、12 个并发重复发货（仅一次交付）、20 个并发到货（库存精确求和）、
+  6 个并发装箱抢 5 册方案量（恰好 5 箱成功）。
+
 ## 并发与顺序
 
 - HTTP 层使用 `ThreadingHTTPServer`，监听队列扩大到 256。
@@ -272,7 +467,7 @@ curl -X POST http://127.0.0.1:8080/api/payouts/PAY1/withdraw \
 python3 -m unittest discover -s tests -v
 ```
 
-共 18 个测试，覆盖：
+共 49 个测试（原清算服务 18 个 + 预售履约 31 个），覆盖：
 
 - 最大余数、余数相同按件编号、凭证差额 `7/10`；
 - 三方 `1/3` 精确原币份额与 `1/3` 碎分；
@@ -283,25 +478,42 @@ python3 -m unittest discover -s tests -v
 - 未拨付退款扣减应付；
 - 已拨付退款恢复原债权顺序、新增现金反向债权、FIFO、跨币种隔离、不足保留余额；
 - 拨付按件号升序、超额原子拒绝、撤回幂等；
-- HTTP 端到端、幂等键头、兼容路径别名、并发消费/拨付/撤回。
+- HTTP 端到端、幂等键头、兼容路径别名、并发消费/拨付/撤回；
+- 预售：甲/乙东西仓改派规范示例、偏好平局、受理优先级缺货、方案随到货重排、版次→合同唯一；
+- 整单额度留足（缺货也留）、同一收款多单与直接交付共享额度、发货把占用转成交付消费、
+  取消只释放未发额度与箱内库存且重复取消幂等、部分发货后取消；
+- 到货幂等、调拨两阶段在途不属于任一仓、到达重复确认、调拨不能动用已装箱库存；
+- 装箱不得超过当前方案量、部分装箱收缩方案、拆箱回库并重排、已发货箱不可拆、重复建箱回放；
+- 发货件数不符/重复件号/全局件号冲突整事务回滚、发货按发货时合同比例快照并接入结算、
+  重复发货只生效一次；
+- 已发预售件退件沿用现有结算/退件流程且不补库存不恢复额度；
+- SQLite 文件重启后预售单/箱/发货/查询完整可复现，业务 ID 重放生效；
+- HTTP 预售全流程与路由、`Idempotency-Key` 重放、并发预售额度/重复发货/并发到货/并发装箱线性化。
+
+规划算法另用 5000 组随机小规模场景与暴力枚举对拍，数量字典序最优与偏好平局指派均完全一致。
 
 ## 代码结构
 
 ```text
 clearing_coop/
   money.py          # 整数分校验、Fraction 解析与序列化、错误类型
-  database.py       # SQLite schema/连接
-  service.py        # 领域服务、事务、取整、台账、退款/债权/并发控制
-  http_server.py    # 标准库 HTTP 路由与服务器
+  database.py       # SQLite schema/连接（含预售仓库/版次/库存/调拨/预售单/箱/发货表）
+  service.py        # 领域服务、事务、取整、台账、退款/债权/并发控制；ClearingService(PresaleMixin)
+  presale.py        # 预售履约：确定性规划器（最大流+字典序）、库存/调拨、预售单、箱、发货、取消
+  http_server.py    # 标准库 HTTP 路由与服务器（清算 + 预售路由）
   __main__.py       # python -m clearing_coop
 tests/
   test_clearing_service.py
   test_http.py
-fixtures/publishing_fixture.json
+  test_presale.py   # 预售领域 + HTTP + 并发（31 个测试）
+fixtures/
+  publishing_fixture.json
+  presale_fixture.json
 scripts/
   run_server.sh
   run_tests.sh
   load_fixture.py
+  presale_demo.py   # 进程内可运行的甲乙规范场景演示（带断言）
 ```
 
 ## 业务不变量
@@ -329,3 +541,32 @@ allocated_cents
 进入 `reversal_deducted_cents`，因此不会重复计算。退款恢复/新增债权的完整资金链另由
 `reversal_records` 与 `reversal_effects` 审计；凭证对账的 `LINE_LEDGER_BALANCE`
 检查会重算上述恒等式。
+
+预售履约额外保证：
+
+11. 每个版次 `edition_id` 只绑定一个 `contract_id`；同一版次的库存与发货交付都使用该合同，
+    发货批次冻结发货当时的合同比例快照。
+12. 任一时点对任意收款：`Σ pieces.amount_cents（该收款全部交付件）
+    + Σ active presale_orders.reserved_cents ≤ receipts.amount_cents`；
+    预售受理、直接交付、发货转换、取消释放都在同一事务内维持该不等式。
+13. 预售单受理即按 `quantity × unit_amount_cents` 全额占用；发货 k 册使
+    `reserved_cents` 减少 `k × unit` 且 `pieces` 消费增加同额；取消使未发单
+    `reserved_cents` 归零，已发部分不回退。
+14. 库存数量守恒（按版次）：
+
+    ```text
+    Σ stock_arrivals.quantity
+      = Σ warehouse_stock.available_qty
+      + Σ stock_transfers.quantity WHERE status='in_transit'
+      + Σ presale_boxes.quantity WHERE status='packed'
+      + Σ presale_boxes.quantity WHERE status='shipped'
+    ```
+
+    到货是唯一入库来源；调拨只在“源仓可用量 ↔ 在途 ↔ 目的仓可用量”之间移动，
+    装箱把可用量移入 `packed` 箱，拆箱/取消把箱量退回可用量，发货把 `shipped` 箱转为
+    已登记交付件（不再占仓库库存）；`unpacked`/`cancelled` 箱的册数已回到可用量。
+15. 每个箱只能装箱/操作当前方案分配给“该预售单 × 该仓”且尚未装箱的数量；
+    已 `shipped` 的箱不可拆回，重复发货/到货/取消只返回首次结果，不产生第二条效果。
+16. 方案对未装箱需求给出的数量向量是受理次序下的字典序最优（早单已满足量不被后单削减），
+    仓库指派在该数量向量下按“受理次序 + 偏好顺序”字典序最优；方案完全由持久事实推导，
+    重启后对同一数据库复算结果相同。
