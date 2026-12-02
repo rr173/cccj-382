@@ -220,8 +220,13 @@ CREATE TABLE IF NOT EXISTS settlement_applications (
     line_id TEXT NOT NULL REFERENCES settlement_lines(line_id),
     payout_id TEXT REFERENCES payouts(payout_id),
     claim_id TEXT REFERENCES claims(claim_id),
-    method TEXT NOT NULL CHECK(method IN ('cash', 'claim_offset')),
+    -- 'bank' applications hold payable while a bank batch is in flight;
+    -- 'bank_paid' is the confirmed actual-paid part released by a bank
+    -- receipt.  The latter behaves like cash for later returns.
+    method TEXT NOT NULL CHECK(method IN ('cash', 'claim_offset', 'bank', 'bank_paid')),
     amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+    -- Bank allocation this application was carved from (bank methods only).
+    bank_instruction_id TEXT,
     created_at TEXT NOT NULL,
     created_seq INTEGER NOT NULL,
     reversed_cents INTEGER NOT NULL DEFAULT 0 CHECK(reversed_cents >= 0),
@@ -240,7 +245,9 @@ CREATE TABLE IF NOT EXISTS claims (
     currency TEXT NOT NULL,
     amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
     remaining_cents INTEGER NOT NULL CHECK(remaining_cents >= 0),
-    source_type TEXT NOT NULL CHECK(source_type IN ('cash_reversal', 'manual')),
+    source_type TEXT NOT NULL CHECK(source_type IN ('cash_reversal', 'manual', 'bank_reversal')),
+    -- The bank receipt line that created a bank_reversal claim, if any.
+    source_receipt_line_id TEXT,
     source_ref TEXT,
     created_at TEXT NOT NULL,
     created_seq INTEGER NOT NULL
@@ -279,8 +286,11 @@ CREATE TABLE IF NOT EXISTS reversal_effects (
     return_id TEXT NOT NULL,
     line_id TEXT NOT NULL,
     effect_order INTEGER NOT NULL,
+    -- bank_hold_deduction: the hold placed by an in-flight bank instruction
+    -- for a returned piece is permanently released (never becomes payable).
     effect_type TEXT NOT NULL
-        CHECK(effect_type IN ('payable_deduction', 'claim_restore', 'claim_create')),
+        CHECK(effect_type IN ('payable_deduction', 'claim_restore', 'claim_create',
+                              'bank_pending', 'bank_hold_deduction')),
     amount_cents INTEGER NOT NULL CHECK(amount_cents >= 0),
     claim_id TEXT,
     application_id TEXT,
@@ -291,6 +301,131 @@ CREATE TABLE IF NOT EXISTS reversal_effects (
 
 CREATE INDEX IF NOT EXISTS idx_reversal_effects_reversal ON reversal_effects(reversal_id);
 CREATE INDEX IF NOT EXISTS idx_reversal_records_return ON reversal_records(return_id);
+
+-- ------------------------------------------------------------------
+-- Bank batch disbursements and multi-report receipts.
+--
+-- A batch is accepted atomically: every instruction holds payable on the
+-- same partner/currency until the bank reports a final result.  Holds are
+-- per piece allocation (bank_allocations); confirmed actual pay is released
+-- to bank_paid applications, confirmed unpaid is released back to payable
+-- only while the piece is still valid.  Everything is persisted so a
+-- restart resumes pending instructions and recognises already-booked
+-- receipt lines.
+-- ------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS bank_batches (
+    batch_id TEXT PRIMARY KEY,
+    -- Canonical hash of the accepted request (without idempotency key); a
+    -- resend with the same id must match it exactly.
+    request_hash TEXT NOT NULL,
+    request_json TEXT NOT NULL,
+    -- The accepted response snapshot, replayed verbatim by an identical
+    -- resend of the same batch id.
+    result_json TEXT NOT NULL,
+    instruction_count INTEGER NOT NULL CHECK(instruction_count > 0),
+    total_proposed_cents INTEGER NOT NULL CHECK(total_proposed_cents > 0),
+    status TEXT NOT NULL DEFAULT 'submitted'
+        CHECK(status IN ('submitted', 'settled')),
+    created_at TEXT NOT NULL,
+    created_seq INTEGER NOT NULL,
+    idempotency_key TEXT UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS bank_instructions (
+    instruction_id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL REFERENCES bank_batches(batch_id),
+    line_no INTEGER NOT NULL,
+    partner_id TEXT NOT NULL REFERENCES partners(partner_id),
+    currency TEXT NOT NULL,
+    proposed_cents INTEGER NOT NULL CHECK(proposed_cents > 0),
+    -- accepted = submitted and awaiting the final bank result;
+    -- paid / rejected = terminal, set once by the first final receipt line.
+    status TEXT NOT NULL DEFAULT 'accepted'
+        CHECK(status IN ('accepted', 'paid', 'rejected')),
+    final_paid_cents INTEGER,
+    bank_ref TEXT,
+    result_receipt_line_id TEXT,
+    finalized_at TEXT,
+    created_at TEXT NOT NULL,
+    created_seq INTEGER NOT NULL,
+    UNIQUE (batch_id, line_no)
+);
+
+CREATE TABLE IF NOT EXISTS bank_allocations (
+    allocation_id TEXT PRIMARY KEY,
+    instruction_id TEXT NOT NULL REFERENCES bank_instructions(instruction_id),
+    batch_id TEXT NOT NULL REFERENCES bank_batches(batch_id),
+    line_id TEXT NOT NULL REFERENCES settlement_lines(line_id),
+    -- The in-flight hold application created for this allocation.  It is
+    -- shrunk to the confirmed paid amount on a final result (or removed when
+    -- nothing was paid); NULL means no application remains.
+    application_id TEXT,
+    -- The return's ``bank_pending`` reversal effect for this allocation,
+    -- replaced by the paid/unpaid split when the final result arrives.
+    reversal_effect_id TEXT,
+    -- The return that covered this allocation while it was still bank-held.
+    return_id TEXT,
+    piece_no INTEGER NOT NULL,
+    partner_id TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    -- Order of occupation: ascending occupation_seq within an instruction
+    -- is the piece order used to apply the actual-paid amount.
+    occupation_seq INTEGER NOT NULL,
+    amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+    -- awaiting = still bank-held (even when the piece has been returned);
+    -- paid = fully paid; partial_* = partly paid; unpaid_* = nothing paid.
+    -- *_released means the piece was still valid, so the unpaid part went
+    -- back to payable; *_returned means the piece had already been returned,
+    -- so the unpaid part became a return deduction and never payable again.
+    resolution TEXT NOT NULL DEFAULT 'awaiting'
+        CHECK(resolution IN ('awaiting', 'paid', 'partial_released', 'partial_returned',
+                             'unpaid_released', 'unpaid_returned')),
+    paid_cents INTEGER NOT NULL DEFAULT 0 CHECK(paid_cents >= 0),
+    created_seq INTEGER NOT NULL,
+    UNIQUE (instruction_id, occupation_seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_bank_alloc_piece ON bank_allocations(piece_no);
+CREATE INDEX IF NOT EXISTS idx_bank_alloc_line ON bank_allocations(line_id);
+CREATE INDEX IF NOT EXISTS idx_bank_alloc_instruction ON bank_allocations(instruction_id);
+CREATE INDEX IF NOT EXISTS idx_bank_instructions_batch ON bank_instructions(batch_id);
+
+CREATE TABLE IF NOT EXISTS bank_receipts (
+    receipt_report_id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL REFERENCES bank_batches(batch_id),
+    line_count INTEGER NOT NULL CHECK(line_count > 0),
+    request_hash TEXT NOT NULL,
+    request_json TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    created_seq INTEGER NOT NULL,
+    idempotency_key TEXT UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS bank_receipt_lines (
+    receipt_line_id TEXT PRIMARY KEY,
+    receipt_report_id TEXT NOT NULL REFERENCES bank_receipts(receipt_report_id),
+    batch_id TEXT NOT NULL REFERENCES bank_batches(batch_id),
+    instruction_id TEXT NOT NULL REFERENCES bank_instructions(instruction_id),
+    line_no INTEGER NOT NULL,
+    -- The actual-paid amount from this report.  A later report for the same
+    -- instruction may only top it up (topup = applied increment); it can
+    -- never lower an already-confirmed amount.
+    final_paid_cents INTEGER NOT NULL CHECK(final_paid_cents >= 0),
+    -- applied = first final result or a valid later top-up; ignored = the
+    -- instruction already had exactly this final result (idempotent duplicate
+    -- report).  Unknown/conflicting lines reject the whole report.
+    outcome TEXT NOT NULL CHECK(outcome IN ('applied', 'ignored')),
+    applied_delta_cents INTEGER NOT NULL DEFAULT 0 CHECK(applied_delta_cents >= 0),
+    bank_ref TEXT,
+    created_at TEXT NOT NULL,
+    created_seq INTEGER NOT NULL,
+    UNIQUE (receipt_report_id, line_no)
+);
+
+CREATE INDEX IF NOT EXISTS idx_bank_receipt_lines_instruction
+    ON bank_receipt_lines(instruction_id);
 
 -- ------------------------------------------------------------------
 -- Pre-sale fulfillment: warehouses, editions (edition -> one contract),
@@ -434,6 +569,62 @@ CREATE INDEX IF NOT EXISTS idx_shipments_presale ON presale_shipments(presale_id
 """
 
 
+# ``CREATE TABLE IF NOT EXISTS`` cannot widen a CHECK constraint, so an
+# existing database created by an earlier version is migrated in place.  The
+# two tables whose CHECK enums gained bank values are rebuilt (SQLite has no
+# ALTER CHECK) with the new DDL from SCHEMA; their straight ALTER columns are
+# handled separately.  All DDL and rebuilds are idempotent.
+_REBUILT_TABLES = ("settlement_applications", "reversal_effects", "claims")
+
+
+def _table_ddl(table: str) -> str:
+    start = SCHEMA.index(f"CREATE TABLE IF NOT EXISTS {table} (")
+    end = SCHEMA.index(");", start) + 2
+    return SCHEMA[start:end].replace(
+        f"CREATE TABLE IF NOT EXISTS {table} (", f"CREATE TABLE {table}__new ("
+    )
+
+
+def _rebuild_table(conn: sqlite3.Connection, table: str) -> None:
+    old_columns = [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
+    ddl = _table_ddl(table)
+    temporarily_off = conn.execute("PRAGMA foreign_keys").fetchone()[0]
+    if temporarily_off:
+        conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(ddl)
+        new_columns = [row[1] for row in conn.execute(f"PRAGMA table_info({table}__new)")]
+        shared = [col for col in new_columns if col in old_columns]
+        columns = ", ".join(shared)
+        conn.execute(f"INSERT INTO {table}__new ({columns}) SELECT {columns} FROM {table}")
+        conn.execute(f"DROP TABLE {table}")
+        conn.execute(f"ALTER TABLE {table}__new RENAME TO {table}")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        if temporarily_off:
+            conn.execute("PRAGMA foreign_keys = ON")
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    for table in _REBUILT_TABLES:
+        ddl = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+        ).fetchone()
+        if ddl is None:  # executescript just created it with the current DDL
+            continue
+        sql = ddl[0] or ""
+        if "bank" not in sql:
+            _rebuild_table(conn, table)
+    # Recreate any indexes that belonged to rebuilt tables; executescript has
+    # already created them for fresh databases, and CREATE INDEX IF NOT EXISTS
+    # keeps this idempotent after a rebuild.
+    conn.executescript(SCHEMA)
+
+
 def connect_db(path: str | Path = ":memory:") -> sqlite3.Connection:
     path = str(path)
     if path != ":memory:":
@@ -443,4 +634,5 @@ def connect_db(path: str | Path = ":memory:") -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 5000")
     conn.executescript(SCHEMA)
+    _migrate(conn)
     return conn

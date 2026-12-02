@@ -14,6 +14,9 @@
 - 已结清件退款时恢复原冲债债权顺序，并把现金实拨反向登记为同收款方、同币种可抵后账债权；
 - 债权 FIFO、禁止跨币种抵销、未来应付不足保留余额；
 - 拨付撤回与并发串行化、幂等键、HTTP 与整数分测试。
+- **银行批量拨付与回执入账**：财务提交带唯一编号的批次，受理即按件号顺序占用应付并视为已交银行；
+  同一批次可多次回报，实付按当初占用顺序逐件落账，未付部分仅对仍有效件恢复应付；退件与回执
+  任意先后到达结果一致；服务重启后继续处理未决指令并识别已入账回报（见后文专章）。
 - **预售履约**：仓库与版次资料、版次→唯一作品合同；到货登记与调拨两阶段（在途不属于任何仓）；
   预售单关联已有收款与合同、整单全额留额度（缺货也留足），同一收款可支持多单并与直接交付共享额度；
   受理次序优先的确定性重排方案（数量字典序最优 + 仓库偏好字典序平局），支持早单改派仓库（甲走西、乙走东）；
@@ -72,7 +75,9 @@ python3 scripts/load_fixture.py \
 `POST /api/settle`、`POST|GET /api/disbursements`、`POST /api/returns`
 （有 `piece_no` 走指定件退件，否则按 `receipt_id` 自动选最新件）、
 `POST /api/payouts/{id}/cancel`，以及 `GET /api/reconcile/voucher/{id}`、
-`GET /api/reconcile/piece/{piece_no}`、`GET /api/reconcile/receipt/{receipt_id}`。
+`GET /api/reconcile/piece/{piece_no}`、`GET /api/reconcile/receipt/{receipt_id}`；
+银行批量拨付使用 `POST /api/bank/batches`、`GET /api/bank/batches[/{id}]`、
+`POST|GET /api/bank/batches/{id}/receipts`、`GET /api/bank/instructions/{id}`、`GET /api/bank/summary`。
 `GET /` 或 `GET /api` 返回路由索引。
 
 ### 基础资料与交易录入
@@ -260,6 +265,152 @@ curl -X POST http://127.0.0.1:8080/api/payouts/PAY1/withdraw \
 只产生一条 `payout_withdrawals`，后续请求返回已有结果和 `replayed_withdrawal=true`。
 若该拨付的应用已经被后续退件流程用于恢复/新增债权，则返回
 `409 PAYOUT_UNWOUND_BY_REFUND`，避免两套反向互相覆盖。
+
+## 银行批量拨付与回执入账（Bank Batch Disbursement）
+
+财务定期把一批画册分成款交给银行处理。银行可能隔几天才通知哪些款实际打出，这期间合作方还会
+收到其他款，客户也可能退件。本服务用本地 HTTP 模拟银行：**由调用方提交银行结果，不连接真实银行。**
+
+### 领域模型
+
+| 对象 | 说明 |
+| --- | --- |
+| 批次 `bank_batches` | `batch_id` 唯一；受理时持久化请求与响应快照 |
+| 指令 `bank_instructions` | 每条含 `line_no`、`partner_id`、`currency`、`proposed_cents`；状态 `accepted → paid / rejected` |
+| 占用 `bank_allocations` | 指令按件号顺序占用的每个结算行、占用顺序 `occupation_seq`、占用分与最终落账结果 |
+| 回执 `bank_receipts` / `bank_receipt_lines` | 一次回报及其逐行最终结果、银行流水号、是否实际生效 |
+
+“应付 / 银行处理中 / 实付”三栏随受理与回执实时变化：
+
+```text
+应付       = settlement_lines.remaining_cents 之和（可直接再拨付/冲债）
+处理中     = 状态 accepted 的指令中仍在等待最终结果的占用分之和
+已实付     = 已终局指令的 final_paid_cents 之和
+```
+
+### 受理规则
+
+`POST /api/bank/batches`：
+
+```json
+{
+  "batch_id": "B-2026-07",
+  "instructions": [
+    {"line_no": 1, "partner_id": "P_A", "currency": "USD", "proposed_cents": 400},
+    {"line_no": 2, "partner_id": "P_B", "currency": "USD", "proposed_cents": 600}
+  ]
+}
+```
+
+- 指令在同一 `BEGIN IMMEDIATE` 事务内**严格按请求中的行顺序**处理；
+- 每行按现有拨付规则 `piece_no ASC, position ASC, line_id ASC` 占用**该合作方 + 该币种**的可付余额，
+  返回可交给银行的指令和逐件金额（`allocations[].piece_no / amount_cents / occupation_seq`）；
+- 任一行额度不足，整批回滚并返回 `409 BANK_INSUFFICIENT_PAYABLE`，不留下部分占用；
+- **受理即视为已交银行**：被占用的分立即从 `remaining_cents` 扣除，不能再被其他批次、原有
+  `POST /api/payouts` 或 `POST /api/claims/apply` 使用；本地没有任何撤回接口能释放它
+  （银行指令不是 payout，`/api/payouts/{id}/withdraw` 对它是 404）；
+- 同一 `batch_id` 原样重送返回原指令（`replayed: true`），内容不同返回 `409 BANK_BATCH_CONFLICT`。
+
+### 回执规则
+
+`POST /api/bank/batches/{batch_id}/receipts`（别名 `/results`、`/confirm`）：
+
+```json
+{
+  "receipt_id": "BR-1",
+  "lines": [
+    {"line_no": 1, "final_paid_cents": 350, "bank_ref": "SER-1001"},
+    {"line_no": 2, "final_paid_cents": 0}
+  ]
+}
+```
+
+- 同一批次可分多次回报；`final_paid_cents` 为最终实付分，`0` 表示拒付且无须 `bank_ref`；
+- 实付不得超过拟付；正数实付必须带非空 `bank_ref`；
+- 实付按该指令最初的 `occupation_seq` 依次落账，**中间发生退件也不能把该件对应的实付改拨给别件**；
+- 未付部分仅对**仍有效**的件恢复为可付（`remaining_cents` 增加）；已退件件的未付部分归为退件扣减，
+  永不恢复为应付；
+- 同一行的最终结果只生效一次：重复上报**完全一致**的结果成功且 `outcome=ignored`；相互矛盾的终局、
+  同一次回报内或跨回报重复使用同一 `bank_ref` 的不同付款、未知指令行，**整份回报拒绝**（事务回滚）；
+- 同一 `receipt_id` 原样重送返回首次结果（`replayed: true`），内容不同返回 `409 BANK_RECEIPT_CONFLICT`；
+- 银行确认的实付是 `bank_paid` 结算应用，只能用退件流程处理，不能被原有拨付撤回接口反转。
+
+### 退件与银行处理中
+
+退件仍走现有 `POST /api/returns` / `/api/refunds`：
+
+- 立即停付该件尚未交银行的应付（就是原有的 `payable_deduction`）；
+- 已交银行、仍在处理中的部分**继续等待回执**：既不恢复为应付，也不立即生成债权；
+- 财务可在退件明细看到未决分数：退件记录的 `bank_pending_cents`（`GET /api/returns`）以及
+  `GET /api/reconciliation/pieces/{no}` 的 `bank_pending_cents` 与逐条 `bank_allocations`；
+- 之后该件回执入账时（无论退件与回报谁先到）：确认实付的部分**在那次回执入账时才**新增同合作方、
+  同币种可抵债权（`source_type=bank_reversal`）；确认未付的部分记为退件扣减
+  （`reversal_deducted_cents` + `bank_hold_deduction` 效果），永不恢复为可用应付；
+- 已经实付、之后才退件的部分按原规则记为可抵债权（`bank_paid` 结算应用反向为 `bank_reversal` 债权）；
+- 既有冲债恢复原顺序的规则照常生效；已签凭证的原始分配永不改。
+
+### 对账
+
+- 批次侧：`GET /api/bank/batches/{id}` 逐指令给出拟付、终局实付、流水号、逐件占用与落账结果，
+  以及该批次的全部回报；`GET /api/bank/batches/{id}/receipts` 单列回报。
+- 原件侧：`GET /api/reconciliation/pieces/{no}` 与凭证对账的每行新增 `bank_allocations`；
+  凭证台账恒等式新增“银行处理中”项：
+
+```text
+allocated_cents = remaining_cents
+                + Σ 仍有效的现金/冲债/银行实付应用
+                + reversal_deducted_cents       # 含银行未付扣减
+                + Σ 已被退件 unwind 的结算应用
+                + Σ 仍在等待的银行占用           # bank_in_flight_cents
+```
+
+- 财务汇总：`GET /api/bank/summary?partner_id=&currency=` 与
+  `GET /api/partners/{id}/ledger?currency=` 的 `bank_in_flight_cents` / `bank_confirmed_paid_cents`。
+
+### 顺序、并发与重启
+
+- 批次受理、银行回报、旧拨付/冲债、退件全部由同一把 `RLock` + `BEGIN IMMEDIATE` 串行化，
+  因此“回报与退件同时到达”等价于某个完整受理次序，最终金额与依次受理两笔完全一致
+  （测试 `test_concurrent_receipt_and_return_linearize` /
+  `test_return_then_receipt_and_receipt_then_return_converge`）。
+- 批次、指令、占用、回报全部落库；**服务重启后**未决指令仍为 `accepted` 且继续等待回执，
+  已入账回报可被识别为重复（`outcome=ignored`）或矛盾（拒绝），不会二次生效。
+
+### 财务操作示例
+
+```bash
+# 1) 交银行：受理即占用应付
+curl -s -X POST localhost:8080/api/bank/batches -H 'Content-Type: application/json' -d '{
+  "batch_id":"B-2026-07",
+  "instructions":[
+    {"line_no":1,"partner_id":"P_A","currency":"USD","proposed_cents":400},
+    {"line_no":2,"partner_id":"P_B","currency":"USD","proposed_cents":600}
+  ]}' | python3 -m json.tool
+
+# 2) 随时分清三栏
+curl -s localhost:8080/api/bank/summary | python3 -m json.tool
+
+# 3) 银行第一次回报（部分实付）
+curl -s -X POST localhost:8080/api/bank/batches/B-2026-07/receipts   -H 'Content-Type: application/json'   -d '{"receipt_id":"BR-1","lines":[{"line_no":1,"final_paid_cents":350,"bank_ref":"SER-1001"}]}'
+
+# 4) 客户退件（照旧入口），明细可见未决分数
+curl -s -X POST localhost:8080/api/returns -H 'Content-Type: application/json'   -d '{"piece_no":4102,"return_id":"RET-BANK"}'
+
+# 5) 银行第二次回报（终局、拒付零）
+curl -s -X POST localhost:8080/api/bank/batches/B-2026-07/receipts   -H 'Content-Type: application/json'   -d '{"receipt_id":"BR-2","lines":[{"line_no":2,"final_paid_cents":0}]}'
+
+# 6) 从批次回报与原件两边核对
+curl -s localhost:8080/api/bank/batches/B-2026-07 | python3 -m json.tool
+curl -s localhost:8080/api/reconciliation/pieces/4102 | python3 -m json.tool
+curl -s localhost:8080/api/reconciliation/vouchers/V_BANK | python3 -m json.tool
+```
+
+可复跑的完整演示（进程内启动服务、含退件与两次回报、带断言）：
+
+```bash
+python3 scripts/bank_demo.py
+python3 scripts/bank_demo.py --url http://127.0.0.1:8080
+```
 
 ## 预售履约（Pre-sale Fulfillment）
 
@@ -467,7 +618,7 @@ python3 scripts/load_fixture.py --url http://127.0.0.1:8099 \
 python3 -m unittest discover -s tests -v
 ```
 
-共 49 个测试（原清算服务 18 个 + 预售履约 31 个），覆盖：
+共 79 个测试（原清算服务 18 个 + 预售履约 31 个 + 银行批量拨付与回执 28 个 + HTTP 2 个），覆盖：
 
 - 最大余数、余数相同按件编号、凭证差额 `7/10`；
 - 三方 `1/3` 精确原币份额与 `1/3` 碎分；
@@ -479,6 +630,14 @@ python3 -m unittest discover -s tests -v
 - 已拨付退款恢复原债权顺序、新增现金反向债权、FIFO、跨币种隔离、不足保留余额；
 - 拨付按件号升序、超额原子拒绝、撤回幂等；
 - HTTP 端到端、幂等键头、兼容路径别名、并发消费/拨付/撤回；
+- 银行批量拨付：受理按行顺序/件号顺序占用、额度不足整批拒绝、处理中额度不可被其他批次/
+  旧拨付/冲债使用、批次原样重送回放与改内容拒绝、本地不可撤回；
+- 银行回执：部分实付仅恢复未付、零实付拒付、同一批次多次回报、重复相同结果幂等、
+  矛盾终局/重复流水号/未知指令整份拒绝、实付不超拟付且正数须有流水号、回执重送幂等、
+  已确认实付不可撤回；
+- 银行处理中退件：未决分数可见、回执后实付新增 `bank_reversal` 债权、未付归退件扣减且不恢复、
+  回执先到/退件先到结果一致、回报与退件并发线性化、重启后未决指令继续与已入账回报识别；
+- 同合作方多批次分别持有不同件、银行实付与人工债权在同一行组合、旧版数据库自动升级保留数据；
 - 预售：甲/乙东西仓改派规范示例、偏好平局、受理优先级缺货、方案随到货重排、版次→合同唯一；
 - 整单额度留足（缺货也留）、同一收款多单与直接交付共享额度、发货把占用转成交付消费、
   取消只释放未发额度与箱内库存且重复取消幂等、部分发货后取消；
@@ -500,12 +659,14 @@ clearing_coop/
   database.py       # SQLite schema/连接（含预售仓库/版次/库存/调拨/预售单/箱/发货表）
   service.py        # 领域服务、事务、取整、台账、退款/债权/并发控制；ClearingService(PresaleMixin)
   presale.py        # 预售履约：确定性规划器（最大流+字典序）、库存/调拨、预售单、箱、发货、取消
-  http_server.py    # 标准库 HTTP 路由与服务器（清算 + 预售路由）
+  bank.py           # 银行批量拨付、逐次回执入账、退件与银行处理中协调
+  http_server.py    # 标准库 HTTP 路由与服务器（清算 + 预售 + 银行路由）
   __main__.py       # python -m clearing_coop
 tests/
   test_clearing_service.py
   test_http.py
   test_presale.py   # 预售领域 + HTTP + 并发（31 个测试）
+  test_bank.py      # 银行批量拨付 + 回执 + 退件/重启/并发/旧库升级（28 个测试）
 fixtures/
   publishing_fixture.json
   presale_fixture.json
@@ -514,6 +675,7 @@ scripts/
   run_tests.sh
   load_fixture.py
   presale_demo.py   # 进程内可运行的甲乙规范场景演示（带断言）
+  bank_demo.py      # 银行批次受理、两次回执、退件与对账演示（带断言）
 ```
 
 ## 业务不变量
@@ -532,10 +694,14 @@ scripts/
 ```text
 allocated_cents
   = remaining_cents
-  + Σ(application.amount_cents - application.reversed_cents)  # 仍有效的现金/冲债应用
-  + reversal_deducted_cents                                     # 退款时直接扣减未结清应付
+  + Σ(application.amount_cents - application.reversed_cents)  # 仍有效的现金/冲债/银行实付应用
+  + reversal_deducted_cents                                     # 退款时直接扣减未结清应付（含银行未付）
   + Σ(reversed_cents WHERE unwind_kind='refund')               # 已被退件 unwind 的结算应用
+  + Σ bank_allocations.amount_cents WHERE resolution='awaiting' # 仍在等银行回执的占用
 ```
+
+`method='bank'` 的处理中占用既不是应付也不是实付，只计入恒等式最后一项；
+`method='bank_paid'` 的实付与现金应用同权，可被退件反向为同合作方同币种债权。
 
 拨付撤回造成的应用反转会先把金额恢复到 `remaining_cents`，随后若该件退款，这部分会
 进入 `reversal_deducted_cents`，因此不会重复计算。退款恢复/新增债权的完整资金链另由
@@ -567,6 +733,13 @@ allocated_cents
     已登记交付件（不再占仓库库存）；`unpacked`/`cancelled` 箱的册数已回到可用量。
 15. 每个箱只能装箱/操作当前方案分配给“该预售单 × 该仓”且尚未装箱的数量；
     已 `shipped` 的箱不可拆回，重复发货/到货/取消只返回首次结果，不产生第二条效果。
-16. 方案对未装箱需求给出的数量向量是受理次序下的字典序最优（早单已满足量不被后单削减），
+16. 银行批次受理后，`Σ 处理中占用 + Σ bank_paid 实付 + remaining_cents +
+    reversal_deducted_cents` 对每条结算行守恒；任一占用只会从 `awaiting` 变为
+    `paid / partial_* / unpaid_*`，且仅在终局回执时改变一次。仍有效件的未付部分恢复为应付，
+    已退件件的未付部分只记退件扣减；退件时仍在处理中的占用保持 `awaiting` 直到回执。
+17. 批次、指令行、回执行均以稳定业务 ID 持久化；同 ID 原样重送返回首次结果，
+    改内容拒绝；已入账的最终结果只能被完全相同的结果重复命中（`ignored`），
+    任何矛盾终局整份回报拒绝。
+18. 方案对未装箱需求给出的数量向量是受理次序下的字典序最优（早单已满足量不被后单削减），
     仓库指派在该数量向量下按“受理次序 + 偏好顺序”字典序最优；方案完全由持久事实推导，
     重启后对同一数据库复算结果相同。

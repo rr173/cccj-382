@@ -21,6 +21,7 @@ from typing import Any, Iterator
 from .database import connect_db
 from .money import ApiError, ConflictError, NotFoundError, as_cents, fraction_dict, parse_fraction
 from .presale import PresaleMixin
+from .bank import BankMixin
 
 
 def now_iso() -> str:
@@ -63,7 +64,7 @@ def normalize_currency(value: Any, field: str = "currency") -> str:
     return code
 
 
-class ClearingService(PresaleMixin):
+class ClearingService(BankMixin, PresaleMixin):
     def __init__(self, db_path: str = ":memory:"):
         self.db_path = db_path
         self.conn = connect_db(db_path)
@@ -825,7 +826,12 @@ class ClearingService(PresaleMixin):
 
     def _application_dict(self, row: Any) -> dict[str, Any]:
         item = dict(row)
-        item["active_cents"] = int(row["amount_cents"]) - int(row["reversed_cents"])
+        # A 'bank' application is an in-flight hold: it is neither payable nor
+        # paid cash.  Only confirmed bank_paid applications count as active.
+        item["active_cents"] = (
+            0 if item.get("method") == "bank"
+            else int(row["amount_cents"]) - int(row["reversed_cents"])
+        )
         return item
 
     def voucher_reconciliation(self, voucher_id: str) -> dict[str, Any]:
@@ -881,6 +887,14 @@ class ClearingService(PresaleMixin):
                         (row["line_id"],),
                     )
                 ]
+                line["reversal_effects"] = [
+                    dict(r)
+                    for r in self.conn.execute(
+                        "SELECT * FROM reversal_effects WHERE line_id = ? ORDER BY effect_order, effect_id",
+                        (row["line_id"],),
+                    )
+                ]
+                line["bank_allocations"] = self._bank_allocations_by_line_conn(self.conn, row["line_id"])
                 lines.append(line)
             checks = self._voucher_checks(voucher_dict, lines)
             partner_groups: dict[tuple[str, str], dict[str, Any]] = {}
@@ -988,11 +1002,16 @@ class ClearingService(PresaleMixin):
                 int(a["reversed_cents"]) for a in line.get("applications", [])
                 if a.get("unwind_kind") == "refund"
             )
+            bank_in_flight_cents = sum(
+                int(a["amount_cents"]) for a in line.get("bank_allocations", [])
+                if a.get("resolution") == "awaiting"
+            )
             right_side = (
                 int(line["remaining_cents"])
                 + active_applications
                 + int(line["reversal_deducted_cents"])
                 + refund_reversed_applications
+                + bank_in_flight_cents
             )
             ledger_balances.append(
                 {
@@ -1004,11 +1023,12 @@ class ClearingService(PresaleMixin):
                     "active_applications_cents": active_applications,
                     "reversal_deducted_cents": line["reversal_deducted_cents"],
                     "refund_reversed_applications_cents": refund_reversed_applications,
+                    "bank_in_flight_cents": bank_in_flight_cents,
                     "balanced": right_side == line["allocated_cents"],
                 }
             )
         add("LINE_LEDGER_BALANCE", all(item["balanced"] for item in ledger_balances),
-            "each settlement line balances remaining, active applications, deduction and refund unwind",
+            "each settlement line balances remaining, active applications, deductions, refund unwind and bank holds",
             {"lines": ledger_balances})
 
         by_piece: dict[int, list[dict[str, Any]]] = {}
@@ -1063,6 +1083,16 @@ class ClearingService(PresaleMixin):
                 line_views.append(view)
             returns = [dict(r) for r in self.conn.execute(
                 "SELECT * FROM piece_returns WHERE piece_no = ? ORDER BY created_seq", (piece_no,))]
+            bank_allocations = [self._bank_allocation_view(r) for r in self.conn.execute(
+                "SELECT a.*, i.line_no AS line_no, i.instruction_id AS instruction_id, "
+                "i.status AS instruction_status, i.batch_id AS batch_id "
+                "FROM bank_allocations a JOIN bank_instructions i ON i.instruction_id = a.instruction_id "
+                "WHERE a.piece_no = ? ORDER BY a.created_seq, a.occupation_seq",
+                (piece_no,),
+            )]
+            bank_pending_cents = sum(
+                int(a["amount_cents"]) for a in bank_allocations if a["resolution"] == "awaiting"
+            )
             timeline = [
                 {"event": "delivered", "at": piece["delivered_at"], "seq": piece["created_seq"],
                  "delivery_id": piece["delivery_id"], "receipt_id": piece["receipt_id"]},
@@ -1080,6 +1110,8 @@ class ClearingService(PresaleMixin):
                 "frozen_ratio_snapshot": delivery["ratio_snapshot"],
                 "settlement_lines": line_views,
                 "returns": returns,
+                "bank_allocations": bank_allocations,
+                "bank_pending_cents": bank_pending_cents,
                 "timeline": timeline,
                 "checks": checks,
                 "ok": all(c["ok"] for c in checks),
@@ -1116,9 +1148,12 @@ class ClearingService(PresaleMixin):
                     "post-settlement reversal records equal the integer target shares originally allocated",
                     {"reverse_sum": reverse_sum, "allocated_sum": allocated_sum})
                 effect_sum = sum(e["amount_cents"] for l in lines for e in l["reversal_effects"])
+                bank_pending = sum(e["amount_cents"] for l in lines for e in l["reversal_effects"]
+                                   if e["effect_type"] == "bank_pending")
                 add("REVERSAL_EFFECTS_BALANCE", effect_sum == reverse_sum,
-                    "payable deductions plus restored/new claims equal reversal records",
-                    {"effect_sum": effect_sum, "reverse_sum": reverse_sum})
+                    "payable deductions, bank deductions and restored/new claims equal reversal records",
+                    {"effect_sum": effect_sum, "reverse_sum": reverse_sum,
+                     "bank_pending_cents": bank_pending})
         if returns and returns[0]["stage"] == "post_settlement":
             add("VOUCHER_IMMUTABLE", piece["voucher_id"] is not None,
                 "the signed voucher remains referenced after refund")
@@ -1378,9 +1413,22 @@ class ClearingService(PresaleMixin):
 
     def list_returns(self) -> list[dict[str, Any]]:
         with self.lock:
-            return [dict(r) for r in self.conn.execute(
+            returns = []
+            for row in self.conn.execute(
                 "SELECT * FROM piece_returns ORDER BY created_seq ASC, return_id ASC"
-            )]
+            ):
+                item = dict(row)
+                # Finance sees, per return, how many cents are still with the
+                # bank and undecided for that returned piece.
+                item["bank_pending_cents"] = int(
+                    self.conn.execute(
+                        "SELECT COALESCE(SUM(amount_cents), 0) AS c FROM bank_allocations "
+                        "WHERE piece_no = ? AND resolution = 'awaiting'",
+                        (row["piece_no"],),
+                    ).fetchone()["c"]
+                )
+                returns.append(item)
+            return returns
 
     def withdraw_payout(self, payout_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         payload = dict(payload or {})
@@ -1483,6 +1531,15 @@ class ClearingService(PresaleMixin):
                 "reversal_deducted_cents": sum(l["reversal_deducted_cents"] for l in lines),
                 "claim_remaining_cents": sum(c["remaining_cents"] for c in claims),
                 "cash_paid_cents": sum(p["allocated_cents"] - p["withdrawn_cents"] for p in payouts),
+                "bank_in_flight_cents": sum(
+                    int(a["amount_cents"]) - int(a["paid_cents"])
+                    for a in self._bank_allocations_partner_conn(conn, partner_id, currency)
+                    if a["resolution"] == "awaiting"
+                ),
+                "bank_confirmed_paid_cents": sum(
+                    int(a["paid_cents"])
+                    for a in self._bank_allocations_partner_conn(conn, partner_id, currency)
+                ),
             },
         }
 
@@ -1567,9 +1624,34 @@ class ClearingService(PresaleMixin):
                     (deduction, line["line_id"]),
                 )
 
+            # In-flight bank money for this piece stays parked: it is neither
+            # payable nor claimable until the bank's final result is booked.
+            # Record the hold as a zero-money pending effect so the return
+            # detail can show exactly how many cents are still undecided.
+            bank_holds = conn.execute(
+                "SELECT * FROM bank_allocations WHERE line_id = ? AND resolution = 'awaiting' "
+                "ORDER BY occupation_seq, allocation_id",
+                (line["line_id"],),
+            ).fetchall()
+            for hold in bank_holds:
+                effect_order += 1
+                effect_id = new_id("EFF")
+                conn.execute(
+                    "INSERT INTO reversal_effects(effect_id, reversal_id, return_id, line_id, effect_order, "
+                    "effect_type, amount_cents, claim_id, application_id, original_claim_seq, created_at, created_seq) "
+                    "VALUES (?, ?, ?, ?, ?, 'bank_pending', ?, NULL, ?, NULL, ?, ?)",
+                    (effect_id, reversal_id, return_id, line["line_id"], effect_order,
+                     int(hold["amount_cents"]), hold["allocation_id"], now, self._next_seq(conn)),
+                )
+                conn.execute(
+                    "UPDATE bank_allocations SET return_id = ?, reversal_effect_id = ? WHERE allocation_id = ?",
+                    (return_id, effect_id, hold["allocation_id"]),
+                )
+
             # Unwind the settlements that had cleared the already-settled part.
             applications = conn.execute(
                 "SELECT * FROM settlement_applications WHERE line_id = ? AND reversed_cents < amount_cents "
+                "AND method IN ('cash', 'claim_offset', 'bank_paid') "
                 "ORDER BY created_seq ASC, application_id ASC",
                 (line["line_id"],),
             ).fetchall()
@@ -1607,6 +1689,11 @@ class ClearingService(PresaleMixin):
                     claim_id = new_id("CLM")
                     claim_seq = self._next_seq(conn)
                     conn.execute(
+                        "INSERT INTO claims(claim_id, partner_id, currency, amount_cents, remaining_cents, "
+                        "source_type, source_ref, created_at, created_seq) VALUES (?, ?, ?, ?, ?, "
+                        "'bank_reversal', ?, ?, ?)",
+                        (claim_id, line["partner_id"], line["target_currency"], active, active, return_id, now, claim_seq),
+                    ) if app["method"] == "bank_paid" else conn.execute(
                         "INSERT INTO claims(claim_id, partner_id, currency, amount_cents, remaining_cents, "
                         "source_type, source_ref, created_at, created_seq) VALUES (?, ?, ?, ?, ?, "
                         "'cash_reversal', ?, ?, ?)",
@@ -1688,6 +1775,6 @@ class ClearingService(PresaleMixin):
                 for table in ["receipts", "deliveries", "pieces", "settlement_vouchers", "settlement_lines",
                               "payouts", "claims", "piece_returns", "warehouses", "editions",
                               "stock_arrivals", "stock_transfers", "presale_orders", "presale_boxes",
-                              "presale_shipments"]
+                              "presale_shipments", "bank_batches", "bank_instructions", "bank_receipts"]
             }
             return {"status": "ok", "service": "clearing-coop", "time": now_iso(), "counts": counts}

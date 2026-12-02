@@ -122,6 +122,13 @@ class ClearingHTTPHandler(BaseHTTPRequestHandler):
                     "POST /api/boxes/{box_id}/ship (alias POST /api/shipments)",
                     "POST /api/presales/{presale_id}/cancel",
                     "GET /api/boxes/{box_id}",
+                    "POST /api/bank/batches",
+                    "GET /api/bank/batches",
+                    "GET /api/bank/batches/{batch_id}",
+                    "POST /api/bank/batches/{batch_id}/receipts",
+                    "GET /api/bank/batches/{batch_id}/receipts",
+                    "GET /api/bank/instructions/{instruction_id}",
+                    "GET /api/bank/summary",
                 ],
             }
         if path == "/api/partners":
@@ -144,6 +151,14 @@ class ClearingHTTPHandler(BaseHTTPRequestHandler):
             return {"claims": s.list_claims(query.get("partner_id"), query.get("currency"))}
         if path == "/api/operation-log":
             return {"operations": s.operation_log(int(query.get("limit", "100")))}
+
+        # Bank batch disbursement reads.
+        if path == "/api/bank/batches":
+            return {"batches": s.list_bank_batches()}
+        if path == "/api/bank/receipts":
+            return {"receipts": s.list_bank_receipts(query.get("batch_id"))}
+        if path == "/api/bank/summary":
+            return s.bank_summary(query.get("partner_id"), query.get("currency"))
 
         # Pre-sale fulfillment read endpoints.
         if path == "/api/warehouses":
@@ -188,6 +203,9 @@ class ClearingHTTPHandler(BaseHTTPRequestHandler):
             ("/api/editions/{edition_id}", lambda p: s.get_edition(p["edition_id"])),
             ("/api/presales/{presale_id}", lambda p: s.get_presale(p["presale_id"])),
             ("/api/boxes/{box_id}", lambda p: s.get_box(p["box_id"])),
+            ("/api/bank/batches/{batch_id}/receipts", lambda p: {"receipts": s.list_bank_receipts(p["batch_id"])}),
+            ("/api/bank/batches/{batch_id}", lambda p: s.get_bank_batch(p["batch_id"])),
+            ("/api/bank/instructions/{instruction_id}", lambda p: s.get_bank_instruction(p["instruction_id"])),
         ]
         for pattern, handler in routes:
             params = self._route_match(pattern, path)
@@ -237,6 +255,11 @@ class ClearingHTTPHandler(BaseHTTPRequestHandler):
         if path in ("/api/shipments", "/api/ship"):
             return s.ship_box(None, payload)
 
+        # Bank batch disbursement writes.  The bank is simulated locally: the
+        # caller posts its results to the receipt endpoint.
+        if path in ("/api/bank/batches", "/api/bank/batches/submit"):
+            return s.register_bank_batch(payload)
+
         routes = [
             ("/api/contracts/{contract_id}/ratios", lambda p: s.update_contract_ratios(p["contract_id"], payload)),
             ("/api/receipts/{receipt_id}/refunds", lambda p: s.return_latest_for_receipt(p["receipt_id"], payload)),
@@ -269,6 +292,13 @@ class ClearingHTTPHandler(BaseHTTPRequestHandler):
             ("/api/boxes/{box_id}/unpack", lambda p: s.unpack_box(p["box_id"], payload)),
             ("/api/boxes/{box_id}/ship", lambda p: s.ship_box(p["box_id"], payload)),
             ("/api/boxes/{box_id}/confirm-shipment", lambda p: s.ship_box(p["box_id"], payload)),
+            # Bank batch disbursements + multi-report receipts.
+            ("/api/bank/batches/{batch_id}/receipts",
+             lambda p: s.submit_bank_receipt(p["batch_id"], payload)),
+            ("/api/bank/batches/{batch_id}/results",
+             lambda p: s.submit_bank_receipt(p["batch_id"], payload)),
+            ("/api/bank/batches/{batch_id}/confirm",
+             lambda p: s.submit_bank_receipt(p["batch_id"], payload)),
         ]
         for pattern, handler in routes:
             params = self._route_match(pattern, path)
